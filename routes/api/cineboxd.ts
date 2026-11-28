@@ -267,7 +267,7 @@ const PATHE_SHOWTIMES_EMPTY_TTL = 6 * 60 * 60; // 6h for "not showing here"
 
 const fetchPatheZone = async (
   zone: string = "amsterdam",
-): Promise<PatheZoneShow[]> => {
+): Promise<PatheZoneShow[] | null> => {
   const cacheKey = `pathe:zone:v1:${zone}`;
   const cached = await getCached<PatheZoneShow[]>(cacheKey);
   if (cached !== null) {
@@ -282,7 +282,7 @@ const fetchPatheZone = async (
     if (!response.ok) {
       // Do not cache failures: a rate-limited response must not be frozen
       console.warn(`Failed to fetch Pathé zone ${zone}:`, response.status);
-      return [];
+      return null;
     }
     const data = await response.json();
     const shows = data.shows || [];
@@ -290,7 +290,26 @@ const fetchPatheZone = async (
     return shows;
   } catch (e) {
     console.warn(`Failed to fetch Pathé zone ${zone}:`, e);
-    return [];
+    return null;
+  }
+};
+
+const PATHE_CONCURRENCY = Number(Deno.env.get("PATHE_CONCURRENCY") || "12");
+let patheActive = 0;
+const patheWaiting: (() => void)[] = [];
+
+const withPatheSlot = async <T>(task: () => Promise<T>): Promise<T> => {
+  if (patheActive >= PATHE_CONCURRENCY) {
+    await new Promise<void>((resolve) => patheWaiting.push(resolve));
+  } else {
+    patheActive++;
+  }
+  try {
+    return await task();
+  } finally {
+    const next = patheWaiting.shift();
+    if (next) next();
+    else patheActive--;
   }
 };
 
@@ -299,7 +318,7 @@ const fetchPatheShowtimesForCinema = async (
   filmSlug: string,
   cinemaSlug: string,
   date: string,
-): Promise<PatheShowtime[]> => {
+): Promise<PatheShowtime[] | null> => {
   const cacheKey = `pathe:showtimes:v1:${filmSlug}:${cinemaSlug}:${date}`;
   const cached = await getCached<PatheShowtime[]>(cacheKey);
   if (cached !== null) return cached;
@@ -307,11 +326,17 @@ const fetchPatheShowtimesForCinema = async (
   try {
     const url =
       `${PATHE_BASE_URL}/show/${filmSlug}/showtimes/${cinemaSlug}/${date}?language=nl`;
-    const response = await fetch(url, {
-      headers: { "User-Agent": PATHE_USER_AGENT },
+    const data = await withPatheSlot(async () => {
+      const response = await fetch(url, {
+        headers: { "User-Agent": PATHE_USER_AGENT },
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return null;
+      }
+      return await response.json();
     });
-    if (!response.ok) return []; // never cache failures
-    const data = await response.json();
+    if (data === null) return null; // never cache failures
     const showtimes = Array.isArray(data) ? data : [];
     await setCache(
       cacheKey,
@@ -322,7 +347,7 @@ const fetchPatheShowtimesForCinema = async (
     );
     return showtimes;
   } catch {
-    return [];
+    return null;
   }
 };
 
@@ -445,17 +470,18 @@ const patheShowtimeToShow = (
 // Fetch and process Pathé showtimes for given watchlist titles
 const fetchPatheShowtimes = async (
   watchlistTitles: string[],
-): Promise<Show[]> => {
+): Promise<{ shows: Show[]; complete: boolean }> => {
   try {
     // Get all films showing at Pathé
     const zoneShows = await fetchPatheZone("amsterdam");
+    if (zoneShows === null) return { shows: [], complete: false };
     console.log(`Pathé: fetched ${zoneShows.length} films from zone`);
 
     // Match against watchlist
     const matchedFilms = matchPatheFilmsFromZone(watchlistTitles, zoneShows);
     console.log(`Pathé: matched ${matchedFilms.length} films from watchlist`);
 
-    if (matchedFilms.length === 0) return [];
+    if (matchedFilms.length === 0) return { shows: [], complete: true };
 
     // Pre-fetch TMDB metadata for all matched films in parallel (if API key configured)
     const filmTitles = matchedFilms.map((f) => {
@@ -491,9 +517,10 @@ const fetchPatheShowtimes = async (
     // Generate dates for next 15 days (balance between coverage and API calls)
     const dates = generateDateRange(15);
     const shows: Show[] = [];
+    let failedRequests = 0;
 
-    // Fetch showtimes for each matched film from each cinema
-    // Process films in parallel, but batch cinema requests to avoid overwhelming the API
+    // Fetch showtimes for each matched film from each cinema; withPatheSlot
+    // caps how many requests are in flight to avoid overwhelming the API
     const filmPromises = matchedFilms.map(async (film) => {
       const filmTitle = slugToTitle(film.slug)
         .split(" ")
@@ -512,10 +539,11 @@ const fetchPatheShowtimes = async (
       );
 
       const results = await Promise.all(requests.map((r) => r.promise));
+      failedRequests += results.filter((result) => result === null).length;
 
       return requests
         .flatMap((req, i) =>
-          results[i].map((st) =>
+          (results[i] ?? []).map((st) =>
             patheShowtimeToShow(st, film.slug, filmTitle, req.cinema, metadata)
           )
         );
@@ -524,12 +552,35 @@ const fetchPatheShowtimes = async (
     const filmResults = await Promise.all(filmPromises);
     shows.push(...filmResults.flat());
 
-    console.log(`Pathé: fetched ${shows.length} total showtimes`);
-    return shows;
+    console.log(
+      `Pathé: fetched ${shows.length} total showtimes (${failedRequests} requests failed)`,
+    );
+    return { shows, complete: failedRequests === 0 };
   } catch (e) {
     console.error("Pathé fetch failed:", e);
-    return [];
+    return { shows: [], complete: false };
   }
+};
+
+const keptPatheShows = (
+  previous: Record<string, unknown> | null,
+  fresh: Show[],
+  watchlistTitles: string[],
+): Show[] => {
+  const data = (previous as { data?: { showtimes?: { data?: Show[] } } } | null)
+    ?.data?.showtimes?.data;
+  if (!Array.isArray(data)) return [];
+  const freshIds = new Set(fresh.map((show) => show.id));
+  const normalizedWatchlist = watchlistTitles.map(normalizeTitle);
+  const now = Date.now();
+  return data.filter((show) =>
+    show.chain === "pathe" &&
+    !freshIds.has(show.id) &&
+    new Date(show.startDate).getTime() > now &&
+    normalizedWatchlist.some((title) =>
+      titlesMatch(normalizeTitle(slugToTitle(show.film.slug)), title)
+    )
+  );
 };
 
 // ============ Letterboxd & Cineville Functions ============
@@ -1198,9 +1249,24 @@ export async function fetchAndCacheShowtimes(
     const cinevilleShows = cinevilleResult.status === "fulfilled"
       ? cinevilleResult.value
       : [];
-    const patheShows = patheResult.status === "fulfilled"
+    const pathe = patheResult.status === "fulfilled"
       ? patheResult.value
-      : [];
+      : { shows: [], complete: false };
+    const patheShows = pathe.complete ? pathe.shows : [
+      ...pathe.shows,
+      ...keptPatheShows(
+        await getCached<Record<string, unknown>>(cacheKey),
+        pathe.shows,
+        filmTitles,
+      ),
+    ];
+    if (!pathe.complete) {
+      console.warn(
+        `Pathé: incomplete fetch, kept ${
+          patheShows.length - pathe.shows.length
+        } showtimes from the cached entry`,
+      );
+    }
     const goudaShows = goudaResult.status === "fulfilled"
       ? goudaResult.value
       : [];
