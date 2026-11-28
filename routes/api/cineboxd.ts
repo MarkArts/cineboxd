@@ -265,6 +265,30 @@ const PATHE_ZONE_CACHE_TTL = 12 * 60 * 60; // 12h
 const PATHE_SHOWTIMES_CACHE_TTL = 24 * 60 * 60; // 24h for real showtimes
 const PATHE_SHOWTIMES_EMPTY_TTL = 6 * 60 * 60; // 6h for "not showing here"
 
+const PATHE_BLOCK_MS = 10 * 60 * 1000;
+let patheBlockedUntil = 0;
+
+const patheFetch = async (url: string): Promise<unknown | null> => {
+  if (Date.now() < patheBlockedUntil) return null;
+  const response = await fetch(url, {
+    headers: { "User-Agent": PATHE_USER_AGENT },
+  });
+  if (response.ok) return await response.json();
+  await response.body?.cancel();
+  if (
+    (response.status === 403 || response.status === 429) &&
+    Date.now() >= patheBlockedUntil
+  ) {
+    patheBlockedUntil = Date.now() + PATHE_BLOCK_MS;
+    console.warn(
+      `Pathé: ${response.status} from ${url}, no Pathé requests for ${
+        PATHE_BLOCK_MS / 60000
+      } minutes`,
+    );
+  }
+  return null;
+};
+
 const fetchPatheZone = async (
   zone: string = "amsterdam",
 ): Promise<PatheZoneShow[] | null> => {
@@ -276,15 +300,14 @@ const fetchPatheZone = async (
   }
 
   try {
-    const response = await fetch(`${PATHE_BASE_URL}/zone/${zone}`, {
-      headers: { "User-Agent": PATHE_USER_AGENT },
-    });
-    if (!response.ok) {
+    const data = await patheFetch(`${PATHE_BASE_URL}/zone/${zone}`) as
+      | { shows?: PatheZoneShow[] }
+      | null;
+    if (data === null) {
       // Do not cache failures: a rate-limited response must not be frozen
-      console.warn(`Failed to fetch Pathé zone ${zone}:`, response.status);
+      console.warn(`Failed to fetch Pathé zone ${zone}`);
       return null;
     }
-    const data = await response.json();
     const shows = data.shows || [];
     await setCache(cacheKey, shows, PATHE_ZONE_CACHE_TTL);
     return shows;
@@ -326,16 +349,7 @@ const fetchPatheShowtimesForCinema = async (
   try {
     const url =
       `${PATHE_BASE_URL}/show/${filmSlug}/showtimes/${cinemaSlug}/${date}?language=nl`;
-    const data = await withPatheSlot(async () => {
-      const response = await fetch(url, {
-        headers: { "User-Agent": PATHE_USER_AGENT },
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        return null;
-      }
-      return await response.json();
-    });
+    const data = await withPatheSlot(() => patheFetch(url));
     if (data === null) return null; // never cache failures
     const showtimes = Array.isArray(data) ? data : [];
     await setCache(
