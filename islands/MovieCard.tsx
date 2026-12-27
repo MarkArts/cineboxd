@@ -53,6 +53,7 @@ interface TheaterData {
   theater: {
     name: string;
     address?: { city: string };
+    website?: string;
   };
   shows: Show[];
 }
@@ -446,32 +447,29 @@ export default function MovieCard(
                               ? ` (${subtitleInfo.join(", ")})`
                               : "";
 
+                            const href = show.ticketingUrl ||
+                              data.theater.website || "";
+
                             const ariaLabel = show.ticketingUrl
                               ? `Book tickets for ${timeStr} showing of ${film.title} at ${data.theater.name}${subtitleStr}`
+                              : href
+                              ? `${timeStr} showing of ${film.title} at ${data.theater.name}${subtitleStr} - opens ${data.theater.name} website`
                               : `${timeStr} showing at ${data.theater.name}${subtitleStr} - tickets unavailable`;
 
-                            return (
-                              <a
-                                key={show.id}
-                                href={show.ticketingUrl || "#"}
-                                target={show.ticketingUrl ? "_blank" : "_self"}
-                                rel="noopener noreferrer"
-                                aria-label={ariaLabel}
-                                style={{
-                                  padding: "4px 10px",
-                                  backgroundColor: bgColor,
-                                  color: "white",
-                                  textDecoration: "none",
-                                  borderRadius: "4px",
-                                  fontSize: "13px",
-                                  fontWeight: "500",
-                                  cursor: show.ticketingUrl
-                                    ? "pointer"
-                                    : "default",
-                                  display: "inline-block",
-                                }}
-                                title={subtitleInfo.length > 0 ? subtitleInfo.join(", ") : undefined}
-                              >
+                            const timeStyle = {
+                              padding: "4px 10px",
+                              backgroundColor: bgColor,
+                              color: "white",
+                              textDecoration: "none",
+                              borderRadius: "4px",
+                              fontSize: "13px",
+                              fontWeight: "500",
+                              cursor: href ? "pointer" : "default",
+                              display: "inline-block",
+                            } as const;
+
+                            const timeContent = (
+                              <>
                                 {timeStr}
                                 {subtitleStr && (
                                   <span
@@ -484,6 +482,37 @@ export default function MovieCard(
                                     {subtitleStr}
                                   </span>
                                 )}
+                              </>
+                            );
+
+                            if (!href) {
+                              return (
+                                <span
+                                  key={show.id}
+                                  aria-label={ariaLabel}
+                                  style={timeStyle}
+                                  title={subtitleInfo.length > 0
+                                    ? subtitleInfo.join(", ")
+                                    : undefined}
+                                >
+                                  {timeContent}
+                                </span>
+                              );
+                            }
+
+                            return (
+                              <a
+                                key={show.id}
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={ariaLabel}
+                                style={timeStyle}
+                                title={subtitleInfo.length > 0
+                                  ? subtitleInfo.join(", ")
+                                  : undefined}
+                              >
+                                {timeContent}
                               </a>
                             );
                           })}
