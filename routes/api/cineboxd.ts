@@ -101,6 +101,7 @@ interface Show {
   theater: {
     name: string;
     address?: { city: string };
+    website?: string;
   };
   chain?: "cineville" | "pathe" | "gouda";
   subtitlesList?: string[];
@@ -822,6 +823,7 @@ const fetchCinevilleShowtimes = async (
             venue?: {
               name: string;
               address?: { city?: string };
+              attributes?: { website?: string };
             };
           };
         }[] = result?._embedded?.events || [];
@@ -848,6 +850,7 @@ const fetchCinevilleShowtimes = async (
             theater: {
               name: venue.name,
               address: { city: venue.address?.city ?? "" },
+              website: venue.attributes?.website || undefined,
             },
             chain: "cineville",
             subtitlesList: event.attributes?.subtitles,
@@ -1227,7 +1230,7 @@ export async function fetchAndCacheShowtimes(
 ): Promise<{ resp: Record<string, unknown>; fromCache: boolean }> {
   try {
     // Check cache first (the worker passes force to always refresh)
-    const cacheKey = `showtimes:v26:${listPath}`;
+    const cacheKey = `showtimes:v27:${listPath}`;
     const cached = opts?.force
       ? null
       : await getCached<Record<string, unknown>>(cacheKey);
